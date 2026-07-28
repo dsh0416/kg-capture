@@ -62,12 +62,21 @@ jobs:
           name: kg-capture-windows
           path: dist
 
+      - name: Package Windows artifacts
+        run: |
+          archive="kg-capture-${GITHUB_REF_NAME}-windows.zip"
+          (
+            cd dist
+            zip -r "../${archive}" .
+          )
+          echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
+
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: >-
-          gh release create "$GITHUB_REF_NAME" dist/*
+          gh release create "$GITHUB_REF_NAME" "$ARCHIVE"
           --verify-tag
           --generate-notes
           --title "$GITHUB_REF_NAME"
