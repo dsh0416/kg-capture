@@ -1,8 +1,8 @@
 # KG Capture
 
-KG Capture reads WeSing (全民K歌) lyric timing data and renders the lyrics in an independent, DPI-aware iced window. It does not transfer captured screen images.
+KG Capture reads WeSing (全民K歌) lyric timing data and renders the lyrics in an independent, DPI-aware Native Shell (`nsh.dev`) Win32 / Direct2D / DirectWrite window. It does not transfer captured screen images.
 
-KG Capture 从全民 K 歌进程读取歌词时间轴和播放位置，并在独立、支持 DPI 感知的 iced 窗口中重新渲染歌词。它不会传输屏幕截图。
+KG Capture 从全民 K 歌进程读取歌词时间轴和播放位置，并在独立、支持 DPI 感知的 Native Shell（`nsh.dev`）Win32 / Direct2D / DirectWrite 窗口中重新渲染歌词。它不会传输屏幕截图。
 
 ## Architecture / 架构
 
@@ -10,8 +10,8 @@ The workspace is split by process architecture:
 
 工作区按进程架构拆分：
 
-- `kg-capture.exe`: x64 iced controller and semantic lyric renderer.
-  `kg-capture.exe`：x64 iced 控制器和语义化歌词渲染器。
+- `kg-capture.exe`: x64 Native Shell (`nsh`) controller, separate-PID lyrics window host (`--lyrics-window`), and self-extracting single-binary distribution embedding the x86 injector and hook DLL.
+  `kg-capture.exe`：x64 Native Shell（`nsh`）控制器、独立 PID 歌词窗口进程（`--lyrics-window`）及内嵌 x86 注入器与钩子 DLL 的单一自解压发布二进制。
 - `kg-capture-injector.exe`: x86 helper that launches WeSing suspended, loads the hook DLL, and resumes the child process.
   `kg-capture-injector.exe`：x86 辅助程序，以挂起状态启动全民 K 歌、加载钩子 DLL，然后恢复子进程。
 - `kg_capture_hook.dll`: x86 DLL using Retour runtime hooks around WeSing's lyric render-model update methods.
@@ -34,13 +34,13 @@ IPC 传输两类语义化更新：
 - `PlaybackPosition`: current time, active line, and line progress; sent while playback advances.
   `PlaybackPosition`：包含当前时间、活动歌词行和行内进度；在播放推进时发送。
 
-The iced process performs all text layout and highlighting, so rendering follows its own logical-pixel scale rather than WeSing's GDI/GDI+ DPI behavior.
+The Native Shell host process performs all DirectWrite text layout and highlighting, so rendering follows its own logical-pixel scale rather than WeSing's GDI/GDI+ DPI behavior.
 
-iced 进程负责全部文本布局和高亮，因此渲染遵循自身的逻辑像素缩放，而不受全民 K 歌 GDI/GDI+ DPI 行为的影响。
+Native Shell 宿主进程负责全部 DirectWrite 文本布局和高亮，因此渲染遵循自身的逻辑像素缩放，而不受全民 K 歌 GDI/GDI+ DPI 行为的影响。
 
-The host uses separate windows: `KG Capture` contains connection, diagnostic, and lyric appearance controls, while `KG Lyrics` contains only the lyric presentation intended for OBS capture. The control window can adjust the lyric background color, text color, playback highlight color, active-line font size, candidate-line font size, previous-line visibility, candidate-line count, and left/center/right alignment in real time. Its font list is populated at startup from the installed Windows font families through DirectWrite and uses localized display names from the preferred Windows UI languages. The lyric window can be closed independently and reopened from the control window.
+The host uses two separate processes launched from the same `kg-capture.exe` binary so each window has its own PID (avoiding OBS Window Capture confusion between control and lyric windows): `KG Capture` contains connection, diagnostic, and lyric appearance controls, while `KG Lyrics` runs in a dedicated child process (`--lyrics-window`, bound via a Windows Job Object and synced over IPC) containing only the lyric presentation intended for OBS capture. The control window can adjust the lyric background color, text color, playback highlight color, active-line font size, candidate-line font size, previous-line visibility, candidate-line count, and left/center/right alignment in real time. Its font list is populated at startup from the installed Windows font families through DirectWrite and uses localized display names from the preferred Windows UI languages. The lyric window can be closed independently and reopened from the control window.
 
-宿主程序使用两个独立窗口：`KG Capture` 提供连接、诊断和歌词外观控制，`KG Lyrics` 仅显示供 OBS 采集的歌词。控制窗口可实时调整歌词背景色、文字颜色、播放高亮颜色、活动行字号、候选行字号、是否显示上一句、候选歌词条目数以及左对齐、居中或右对齐。程序启动时通过 DirectWrite 读取已安装的 Windows 字体系列，并按照首选 Windows UI 语言显示本地化字体名称。歌词窗口可以独立关闭，并可从控制窗口重新打开。
+宿主程序使用由同一个 `kg-capture.exe` 启动的两个独立进程，使两个窗口拥有不同 PID（避免 OBS 窗口捕获混淆控制窗口与歌词窗口）：`KG Capture` 提供连接、诊断和歌词外观控制，`KG Lyrics` 运行在独立子进程（`--lyrics-window`，通过 Windows Job Object 绑定生命周期并通过 IPC 实时同步）中，仅显示供 OBS 采集的歌词。控制窗口可实时调整歌词背景色、文字颜色、播放高亮颜色、活动行字号、候选行字号、是否显示上一句、候选歌词条目数以及左对齐、居中或右对齐。程序启动时通过 DirectWrite 读取已安装的 Windows 字体系列，并按照首选 Windows UI 语言显示本地化字体名称。歌词窗口可以独立关闭，并可从控制窗口重新打开。
 
 The selected WeSing executable and lyric appearance are persisted as TOML in `%LOCALAPPDATA%\kg-capture\settings.toml`. The versioned settings format supplies defaults for fields added by later releases. An older application will refuse to overwrite a settings file written by a newer schema version. Existing `settings.conf` files are read once and migrated on the next save.
 
@@ -70,9 +70,7 @@ The command produces and verifies:
 该命令会生成并验证：
 
 ```text
-dist/kg-capture.exe            x64
-dist/kg-capture-injector.exe   x86
-dist/kg_capture_hook.dll       x86
+dist/kg-capture.exe            x64 (embeds x86 injector & hook DLL; self-extracts on demand)
 ```
 
 Build, stage, and run the application:
@@ -117,8 +115,8 @@ cargo xtask test
    点击 **启动 WeSing**。KG Capture 会以挂起的子进程启动全民 K 歌，注入 x86 钩子，然后以全民 K 歌安装目录作为工作目录恢复进程。
 4. KG Capture automatically starts lyric synchronization after the hook connects. Open a song or another WeSing view that loads lyrics; the first semantic timeline may arrive when playback starts or the lyric view next updates.
    钩子连接后，KG Capture 会自动开始歌词同步。打开歌曲或全民 K 歌中其他会加载歌词的页面；第一份语义化时间轴可能会在开始播放或歌词视图下次更新时到达。
-5. Capture the iced KG Lyrics window in OBS if desired.
-   如有需要，可在 OBS 中采集 iced 的 KG Lyrics 窗口。
+5. Capture the KG Lyrics window in OBS if desired.
+   如有需要，可在 OBS 中采集 KG Lyrics 窗口。
 
 Launching WeSing as a child avoids requesting access to an unrelated existing process. Attaching to an existing process remains an injector-only diagnostic mode.
 

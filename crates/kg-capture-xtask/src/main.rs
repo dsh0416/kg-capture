@@ -118,9 +118,12 @@ fn test_all() -> Result<(), String> {
         ],
     )?;
 
-    println!("building the x64 release application");
+    println!("running end-to-end smoke test");
+    smoke_test()?;
+
+    println!("building the single-binary x64 release application");
     run_cargo(
-        "build x64 release application",
+        "build x64 release application with embedded x86 runtime",
         &[
             "build",
             "--release",
@@ -128,11 +131,10 @@ fn test_all() -> Result<(), String> {
             "kg-capture-app",
             "--target",
             "x86_64-pc-windows-msvc",
+            "--features",
+            "embed-runtime",
         ],
     )?;
-
-    println!("running end-to-end smoke test");
-    smoke_test()?;
     println!("all checks passed");
     Ok(())
 }
@@ -342,13 +344,12 @@ fn build_and_stage() -> Result<(), String> {
 }
 
 fn build_release_artifacts() -> Result<(), String> {
-    let builds = [
-        ("kg-capture-app", "x86_64-pc-windows-msvc"),
+    let x86_builds = [
         ("kg-capture-hook", "i686-pc-windows-msvc"),
         ("kg-capture-injector", "i686-pc-windows-msvc"),
     ];
 
-    for (package, target) in builds {
+    for (package, target) in x86_builds {
         run_cargo(
             &format!("build {package} for {target}"),
             &[
@@ -362,6 +363,30 @@ fn build_release_artifacts() -> Result<(), String> {
         )?;
     }
 
+    let root = workspace_root();
+    verify_machine(
+        &root.join("target/i686-pc-windows-msvc/release/kg-capture-injector.exe"),
+        X86,
+    )?;
+    verify_machine(
+        &root.join("target/i686-pc-windows-msvc/release/kg_capture_hook.dll"),
+        X86,
+    )?;
+
+    run_cargo(
+        "build kg-capture-app for x86_64-pc-windows-msvc with embedded x86 runtime",
+        &[
+            "build",
+            "--release",
+            "--package",
+            "kg-capture-app",
+            "--target",
+            "x86_64-pc-windows-msvc",
+            "--features",
+            "embed-runtime",
+        ],
+    )?;
+
     Ok(())
 }
 
@@ -369,29 +394,18 @@ fn stage_artifacts(destination: &Path) -> Result<(), String> {
     let root = workspace_root();
     fs::create_dir_all(destination)
         .map_err(|error| format!("create {}: {error}", destination.display()))?;
-    let artifacts = [
-        (
-            root.join("target/x86_64-pc-windows-msvc/release/kg-capture.exe"),
-            destination.join("kg-capture.exe"),
-        ),
-        (
-            root.join("target/i686-pc-windows-msvc/release/kg-capture-injector.exe"),
-            destination.join("kg-capture-injector.exe"),
-        ),
-        (
-            root.join("target/i686-pc-windows-msvc/release/kg_capture_hook.dll"),
-            destination.join("kg_capture_hook.dll"),
-        ),
-    ];
-    for (source, destination) in artifacts {
-        fs::copy(&source, &destination).map_err(|error| {
-            format!(
-                "stage {} as {}: {error}",
-                source.display(),
-                destination.display()
-            )
-        })?;
+    for stale in ["kg-capture-injector.exe", "kg_capture_hook.dll"] {
+        let _ = fs::remove_file(destination.join(stale));
     }
+    let source = root.join("target/x86_64-pc-windows-msvc/release/kg-capture.exe");
+    let target = destination.join("kg-capture.exe");
+    fs::copy(&source, &target).map_err(|error| {
+        format!(
+            "stage {} as {}: {error}",
+            source.display(),
+            target.display()
+        )
+    })?;
 
     Ok(())
 }
@@ -409,15 +423,7 @@ fn run_cargo(context: &str, arguments: &[&str]) -> Result<(), String> {
 }
 
 fn verify_distribution(distribution: &Path) -> Result<(), String> {
-    let expected = [
-        ("kg-capture.exe", X64),
-        ("kg-capture-injector.exe", X86),
-        ("kg_capture_hook.dll", X86),
-    ];
-    for (file_name, expected_machine) in expected {
-        let path = distribution.join(file_name);
-        verify_machine(&path, expected_machine)?;
-    }
+    verify_machine(&distribution.join("kg-capture.exe"), X64)?;
     Ok(())
 }
 

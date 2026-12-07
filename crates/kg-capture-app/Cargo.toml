@@ -10,16 +10,25 @@ default-run = "kg-capture"
 name = "kg-capture"
 path = "src/main.rs"
 
+[features]
+embed-runtime = []
+
 [dependencies]
 getrandom.workspace = true
-iced.workspace = true
 ipc-channel.workspace = true
 kg-capture-protocol = { path = "../kg-capture-protocol" }
-rfd.workspace = true
+nsh-base.workspace = true
+nsh-core.workspace = true
+nsh-platform-windows.workspace = true
+serde.workspace = true
 thiserror.workspace = true
 toml_edit.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+
+[dev-dependencies]
+nsh-engine.workspace = true
+nsh-testing.workspace = true
 
 [dependencies.windows]
 workspace = true
@@ -27,6 +36,9 @@ features = [
     "Win32_Foundation",
     "Win32_Globalization",
     "Win32_Graphics_DirectWrite",
+    "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Threading",
 ]

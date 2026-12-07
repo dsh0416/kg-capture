@@ -22,16 +22,19 @@ repository = "https://github.com/dsh0416/kg-capture"
 
 [workspace.dependencies]
 getrandom = "0.4"
-iced = { version = "=0.14.0", features = ["image"] }
-ipc-channel = "=0.22.0"
+ipc-channel = "=0.23.2"
+nsh-base = { version = "0.8.1", default-features = false }
+nsh-core = { version = "0.8.1", default-features = false }
+nsh-engine = { version = "0.8.1", default-features = false }
+nsh-platform-windows = { version = "0.8.1", default-features = false }
+nsh-testing = { version = "0.8.1", default-features = false }
 retour = { version = "=0.4.0-alpha.4", default-features = false }
-rfd = { version = "=0.17.2", default-features = false }
 serde = { version = "1.0", features = ["derive"] }
 thiserror = "2.0"
-toml_edit = "0.25.13"
+toml_edit = "0.25.21"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-windows = "0.62.2"
+windows = "0.101.0"
 
 [profile.release]
 lto = "fat"

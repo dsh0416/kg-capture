@@ -95,10 +95,7 @@ impl Session {
             append_log(&host_log, LogLevel::Error, format_args!("{error}"));
             error
         };
-        let injector = component_path("KG_CAPTURE_INJECTOR_PATH", "kg-capture-injector.exe")
-            .map_err(&with_logs)?;
-        let hook =
-            component_path("KG_CAPTURE_HOOK_PATH", "kg_capture_hook.dll").map_err(&with_logs)?;
+        let (injector, hook) = resolve_components().map_err(&with_logs)?;
         append_log(
             &host_log,
             LogLevel::Debug,
@@ -336,7 +333,26 @@ fn injector_error(status: std::process::ExitStatus, status_file: &Path) -> Strin
         .unwrap_or_else(|| format!("injector exited with {status}"))
 }
 
-fn component_path(variable: &str, file_name: &str) -> Result<PathBuf, String> {
+fn resolve_components() -> Result<(PathBuf, PathBuf), String> {
+    let embedded = crate::embedded_runtime::extract()?;
+    let injector = component_path(
+        "KG_CAPTURE_INJECTOR_PATH",
+        "kg-capture-injector.exe",
+        embedded.as_ref().map(|runtime| runtime.injector.as_path()),
+    )?;
+    let hook = component_path(
+        "KG_CAPTURE_HOOK_PATH",
+        "kg_capture_hook.dll",
+        embedded.as_ref().map(|runtime| runtime.hook.as_path()),
+    )?;
+    Ok((injector, hook))
+}
+
+fn component_path(
+    variable: &str,
+    file_name: &str,
+    embedded_fallback: Option<&Path>,
+) -> Result<PathBuf, String> {
     if let Some(path) = env::var_os(variable).map(PathBuf::from) {
         return existing_file(path, variable);
     }
@@ -348,6 +364,12 @@ fn component_path(variable: &str, file_name: &str) -> Result<PathBuf, String> {
     let packaged = executable_directory.join(file_name);
     if packaged.is_file() {
         return Ok(packaged);
+    }
+
+    if let Some(extracted) = embedded_fallback
+        && extracted.is_file()
+    {
+        return Ok(extracted.to_path_buf());
     }
 
     // Developer layout: target/<host triple>/<profile>/kg-capture.exe.

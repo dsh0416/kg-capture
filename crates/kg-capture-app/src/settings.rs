@@ -261,10 +261,7 @@ fn optional_table<'a>(
     }
 }
 
-fn optional_value<'a>(
-    table: &'a dyn TableLike,
-    key: &str,
-) -> Result<Option<&'a Value>, String> {
+fn optional_value<'a>(table: &'a dyn TableLike, key: &str) -> Result<Option<&'a Value>, String> {
     match table.get(key) {
         None => Ok(None),
         Some(item) => item
@@ -309,11 +306,7 @@ fn optional_usize(table: &dyn TableLike, key: &str) -> Result<Option<usize>, Str
 
 fn optional_bool(table: &dyn TableLike, key: &str) -> Result<Option<bool>, String> {
     optional_value(table, key)?
-        .map(|value| {
-            value
-                .as_bool()
-                .ok_or_else(|| format!("{key} 必须是布尔值"))
-        })
+        .map(|value| value.as_bool().ok_or_else(|| format!("{key} 必须是布尔值")))
         .transpose()
 }
 
@@ -399,8 +392,7 @@ fn save_to(path: &Path, settings: &Settings) -> Result<(), SettingsError> {
         AlignmentSetting::Right => "right",
     };
     document["lyrics"]["alignment"] = value(alignment);
-    document["lyrics"]["active_font_size"] =
-        value(f64::from(settings.lyrics.active_font_size));
+    document["lyrics"]["active_font_size"] = value(f64::from(settings.lyrics.active_font_size));
     document["lyrics"]["candidate_font_size"] =
         value(f64::from(settings.lyrics.candidate_font_size));
     document["lyrics"]["show_previous_line"] = value(settings.lyrics.show_previous_line);
@@ -466,9 +458,8 @@ fn load_legacy_from(path: &Path) -> Result<Option<Settings>, SettingsError> {
             .ok_or_else(|| parse_error(path, format!("第 {line_number} 行缺少“=”分隔符")))?;
         let key = key.trim();
         let value = value.trim();
-        let invalid = |reason: String| {
-            parse_error(path, format!("第 {line_number} 行无效: {reason}"))
-        };
+        let invalid =
+            |reason: String| parse_error(path, format!("第 {line_number} 行无效: {reason}"));
 
         match key {
             "version" => {
@@ -540,9 +531,7 @@ fn parse_legacy_font(value: &str) -> Result<FontSetting, &'static str> {
 }
 
 fn parse_legacy_f32(value: &str) -> Result<f32, String> {
-    let value = value
-        .parse::<f32>()
-        .map_err(|error| error.to_string())?;
+    let value = value.parse::<f32>().map_err(|error| error.to_string())?;
     if value.is_finite() {
         Ok(value)
     } else {
@@ -670,16 +659,9 @@ lyrics = { background = "#010203", alignment = "right" }
     #[test]
     fn rejects_non_finite_font_sizes() {
         let path = test_path("non-finite", "toml");
-        fs::write(
-            &path,
-            "version = 1\n\n[lyrics]\nactive_font_size = nan\n",
-        )
-        .unwrap();
+        fs::write(&path, "version = 1\n\n[lyrics]\nactive_font_size = nan\n").unwrap();
 
-        assert!(matches!(
-            load_from(&path),
-            Err(SettingsError::Parse { .. })
-        ));
+        assert!(matches!(load_from(&path), Err(SettingsError::Parse { .. })));
         let _ = fs::remove_file(path);
     }
 
@@ -719,10 +701,7 @@ lyrics = { background = "#010203", alignment = "right" }
 
         let settings = load_legacy_from(&path).unwrap().unwrap();
         assert_eq!(settings.executable_path, r"C:\WeSing\WeSing.exe");
-        assert_eq!(
-            settings.lyrics.font,
-            FontSetting::Named("微软雅黑".into())
-        );
+        assert_eq!(settings.lyrics.font, FontSetting::Named("微软雅黑".into()));
         let _ = fs::remove_file(path);
     }
 }
