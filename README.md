@@ -21,9 +21,9 @@ The workspace is split by process architecture:
 - `kg-capture-fixture`: x86 semantic test source used by `cargo xtask smoke`.
   `kg-capture-fixture`：供 `cargo xtask smoke` 使用的 x86 语义测试数据源。
 
-The hook locates `CLyricRenderWnd` and `CLyricRenderWndForLiveShow` from RTTI in `KSongsUI.dll`, verifies the known update-function prologue, and only then installs detours. Unsupported DLL builds fail closed instead of using unchecked fixed addresses.
+The hook locates `CLyricRenderWnd` and `CLyricRenderWndForLiveShow` from RTTI in `KSongsUI.dll`, verifies the known update-function header, tail, and epilogue bytes, resolves the render-state member offsets from those verified instructions, and only then installs detours. Unsupported DLL builds fail closed instead of using unchecked fixed addresses or offsets.
 
-钩子通过 `KSongsUI.dll` 中的 RTTI 定位 `CLyricRenderWnd` 和 `CLyricRenderWndForLiveShow`，验证已知更新函数的序言字节后才安装跳转钩子。不受支持的 DLL 版本会安全退出，而不会使用未经检查的固定地址。
+钩子通过 `KSongsUI.dll` 中的 RTTI 定位 `CLyricRenderWnd` 和 `CLyricRenderWndForLiveShow`，验证已知更新函数的头部、尾部与序言/尾声字节并从中解析成员偏移量，随后才安装跳转钩子。不受支持的 DLL 版本会安全退出，而不会使用未经检查的固定地址或偏移量。
 
 IPC carries two kinds of semantic updates:
 
@@ -124,9 +124,9 @@ Launching WeSing as a child avoids requesting access to an unrelated existing pr
 
 ## Compatibility and diagnostics / 兼容性与诊断
 
-The current semantic reader is validated against WeSing/`KSongsUI.dll` version `2.21.176.1220`. A different binary may have a different internal lyric structure. The hook checks RTTI and function bytes and reports an unsupported-version error instead of installing a guessed detour.
+The current semantic reader is validated against WeSing/`KSongsUI.dll` versions `2.21.176.1220` and `2.21.208.1208`. A different binary may have a different internal lyric structure. The hook checks RTTI and update-function instructions, resolves `CLyricRenderWnd` / `CLyricRenderWndForLiveShow` field offsets directly from the verified code, and reports an unsupported-version error instead of installing a guessed detour.
 
-当前语义读取器已针对全民 K 歌的 `KSongsUI.dll` 版本 `2.21.176.1220` 完成验证。其他二进制版本的内部歌词结构可能不同。钩子会检查 RTTI 和函数字节；遇到不受支持的版本时会报告错误，而不会安装猜测得出的跳转钩子。
+当前语义读取器已针对全民 K 歌的 `KSongsUI.dll` 版本 `2.21.176.1220` 和 `2.21.208.1208` 完成验证。其他二进制版本的内部歌词结构可能不同。钩子会检查 RTTI 与更新函数指令并直接从已验证的代码中解析 `CLyricRenderWnd` / `CLyricRenderWndForLiveShow` 字段偏移量；遇到不受支持的版本时会报告错误，而不会安装猜测得出的跳转钩子。
 
 Each launch creates a session directory under:
 

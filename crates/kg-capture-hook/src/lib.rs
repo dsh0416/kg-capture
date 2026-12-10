@@ -34,6 +34,15 @@ type RenderUpdateFn = unsafe extern "system" fn(*mut c_void, f32) -> i32;
 const STANDARD_RTTI: &[u8] = b".?AVCLyricRenderWnd@@\0";
 const LIVE_RTTI: &[u8] = b".?AVCLyricRenderWndForLiveShow@@\0";
 const UPDATE_PROLOGUE: &[u8] = &[0x55, 0x8b, 0xec, 0x83, 0xe4, 0xf8, 0x83, 0xec, 0x54, 0x53];
+const UPDATE_HEADER_PREFIX: &[u8] = &[
+    0x55, 0x8b, 0xec, 0x83, 0xe4, 0xf8, 0x83, 0xec, 0x54, 0x53, 0x8b, 0x5d, 0x08, 0x8b, 0x43, 0x04,
+    0x56, 0x57, 0x50, 0xff, 0x15,
+];
+const UPDATE_EPILOGUE: &[u8] = &[
+    0x5f, 0x5e, 0x33, 0xc0, 0x5b, 0x8b, 0xe5, 0x5d, 0xc2, 0x08, 0x00,
+];
+const MAX_UPDATE_FUNCTION_BYTES: usize = 0x1_000;
+const LYRIC_DATA_LINES_OFFSET: usize = 0x1c;
 const MAX_LINES: usize = 2_000;
 const MAX_WORDS_PER_LINE: usize = 256;
 const MAX_WORD_UTF16: usize = 1_024;
@@ -61,6 +70,8 @@ impl LogLevel {
 
 static STANDARD_UPDATE: OnceLock<GenericDetour<RenderUpdateFn>> = OnceLock::new();
 static LIVE_UPDATE: OnceLock<GenericDetour<RenderUpdateFn>> = OnceLock::new();
+static STANDARD_LAYOUT: OnceLock<RenderLayout> = OnceLock::new();
+static LIVE_LAYOUT: OnceLock<RenderLayout> = OnceLock::new();
 static EVENT_QUEUE: OnceLock<SyncSender<HookEvent>> = OnceLock::new();
 static CAPTURE_STATE: OnceLock<Mutex<CaptureState>> = OnceLock::new();
 static LOG_FILE: OnceLock<Mutex<File>> = OnceLock::new();
@@ -259,6 +270,11 @@ fn install_hooks() -> Result<Option<String>, String> {
         return Ok(Some("semantic fixture mode".into()));
     }
 
+    if let (Some(standard_detour), Some(live_detour)) = (STANDARD_UPDATE.get(), LIVE_UPDATE.get()) {
+        enable_detours(standard_detour, live_detour)?;
+        return Ok(None);
+    }
+
     hook_log(LogLevel::Info, format_args!("waiting for KSongsUI.dll"));
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     let module = loop {
@@ -294,9 +310,37 @@ fn install_hooks() -> Result<Option<String>, String> {
         LogLevel::Debug,
         format_args!("lyric update targets standard=0x{standard:08x} live=0x{live:08x}"),
     );
-    unsafe {
-        verify_update_target(standard)?;
-        verify_update_target(live)?;
+    let standard_layout = unsafe { resolve_render_layout(&image, standard, "standard") }?;
+    let live_layout = unsafe { resolve_render_layout(&image, live, "live-show") }?;
+    hook_log(
+        LogLevel::Info,
+        format_args!(
+            "resolved standard layout current_line=0x{:x} line_progress=0x{:x} lines_begin=0x{:x} lines_end=0x{:x}",
+            standard_layout.current_line,
+            standard_layout.line_progress,
+            standard_layout.lines_begin,
+            standard_layout.lines_end
+        ),
+    );
+    hook_log(
+        LogLevel::Info,
+        format_args!(
+            "resolved live-show layout current_line=0x{:x} line_progress=0x{:x} lines_begin=0x{:x} lines_end=0x{:x}",
+            live_layout.current_line,
+            live_layout.line_progress,
+            live_layout.lines_begin,
+            live_layout.lines_end
+        ),
+    );
+    if STANDARD_LAYOUT.get().is_none() {
+        STANDARD_LAYOUT
+            .set(standard_layout)
+            .map_err(|_| "standard lyric layout initialized concurrently".to_owned())?;
+    }
+    if LIVE_LAYOUT.get().is_none() {
+        LIVE_LAYOUT
+            .set(live_layout)
+            .map_err(|_| "live lyric layout initialized concurrently".to_owned())?;
     }
 
     if STANDARD_UPDATE.get().is_none() {
@@ -320,19 +364,25 @@ fn install_hooks() -> Result<Option<String>, String> {
             .set(detour)
             .map_err(|_| "live lyric detour initialized concurrently".to_owned())?;
     }
-    for (name, detour) in [
-        ("standard", STANDARD_UPDATE.get()),
-        ("live-show", LIVE_UPDATE.get()),
-    ] {
-        if let Some(detour) = detour
-            && !detour.is_enabled()
-        {
+    enable_detours(
+        STANDARD_UPDATE.get().expect("standard detour initialized"),
+        LIVE_UPDATE.get().expect("live-show detour initialized"),
+    )?;
+    Ok(None)
+}
+
+fn enable_detours(
+    standard: &GenericDetour<RenderUpdateFn>,
+    live: &GenericDetour<RenderUpdateFn>,
+) -> Result<(), String> {
+    for (name, detour) in [("standard", standard), ("live-show", live)] {
+        if !detour.is_enabled() {
             unsafe { detour.enable() }
                 .map_err(|error| format!("enable {name} lyric detour: {error}"))?;
             hook_log(LogLevel::Info, format_args!("{name} lyric detour enabled"));
         }
     }
-    Ok(None)
+    Ok(())
 }
 
 fn disable_hooks() {
@@ -354,12 +404,9 @@ unsafe extern "system" fn standard_update_hook(object: *mut c_void, position: f3
             .expect("standard detour initialized")
             .call(object, position)
     };
-    capture_render_state(
-        object,
-        position,
-        RenderLayout::STANDARD,
-        LyricSource::Standard,
-    );
+    if let Some(&layout) = STANDARD_LAYOUT.get() {
+        capture_render_state(object, position, layout, LyricSource::Standard);
+    }
     result
 }
 
@@ -371,7 +418,9 @@ unsafe extern "system" fn live_update_hook(object: *mut c_void, position: f32) -
             .expect("live-show detour initialized")
             .call(object, position)
     };
-    capture_render_state(object, position, RenderLayout::LIVE, LyricSource::LiveShow);
+    if let Some(&layout) = LIVE_LAYOUT.get() {
+        capture_render_state(object, position, layout, LyricSource::LiveShow);
+    }
     result
 }
 
@@ -618,27 +667,12 @@ impl Drop for ResetCell<'_> {
     }
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct RenderLayout {
     current_line: usize,
     line_progress: usize,
     lines_begin: usize,
     lines_end: usize,
-}
-
-impl RenderLayout {
-    const STANDARD: Self = Self {
-        current_line: 0x2c,
-        line_progress: 0x30,
-        lines_begin: 0xb8,
-        lines_end: 0xbc,
-    };
-    const LIVE: Self = Self {
-        current_line: 0x100,
-        line_progress: 0x104,
-        lines_begin: 0x190,
-        lines_end: 0x194,
-    };
 }
 
 struct RenderSnapshot {
@@ -827,18 +861,244 @@ fn readable_prefix(address: usize) -> Option<usize> {
     (address >= base && address < end).then_some(end - address)
 }
 
-unsafe fn verify_update_target(address: usize) -> Result<(), String> {
+unsafe fn resolve_render_layout(
+    image: &PeImage,
+    address: usize,
+    name: &str,
+) -> Result<RenderLayout, String> {
     if !readable_range(address, UPDATE_PROLOGUE.len()) {
-        return Err("lyric update target is not readable".into());
+        return Err(format!("{name} lyric update target is not readable"));
     }
-    let actual = unsafe { std::slice::from_raw_parts(address as *const u8, UPDATE_PROLOGUE.len()) };
-    if actual != UPDATE_PROLOGUE {
+    let prologue =
+        unsafe { std::slice::from_raw_parts(address as *const u8, UPDATE_PROLOGUE.len()) };
+    if prologue != UPDATE_PROLOGUE {
         return Err(format!(
-            "unsupported KSongsUI.dll lyric update implementation at 0x{address:08x}; bytes={}",
-            hex_bytes(actual)
+            "unsupported KSongsUI.dll {name} lyric update implementation at 0x{address:08x}; bytes={}",
+            hex_bytes(prologue)
         ));
     }
-    Ok(())
+    let section_limit = image
+        .executable_tail_len(address)
+        .ok_or_else(|| format!("{name} lyric update target 0x{address:08x} is not executable"))?;
+    let readable_limit = readable_prefix(address)
+        .ok_or_else(|| format!("{name} lyric update target 0x{address:08x} is not readable"))?;
+    let inspect_len = section_limit
+        .min(readable_limit)
+        .min(MAX_UPDATE_FUNCTION_BYTES);
+    let bytes = unsafe { std::slice::from_raw_parts(address as *const u8, inspect_len) };
+    parse_render_layout(bytes, address, |target| image.executable(target)).map_err(|reason| {
+        format!("unsupported KSongsUI.dll {name} lyric update layout at 0x{address:08x}: {reason}")
+    })
+}
+
+fn parse_render_layout(
+    bytes: &[u8],
+    function_address: usize,
+    is_executable: impl Fn(usize) -> bool,
+) -> Result<RenderLayout, String> {
+    if bytes.get(..UPDATE_HEADER_PREFIX.len()) != Some(UPDATE_HEADER_PREFIX) {
+        return Err("update header mismatch".into());
+    }
+    // Skip IsWindow IAT target address (4 bytes).
+    let mut cursor = UPDATE_HEADER_PREFIX.len() + 4;
+    if bytes.get(cursor..cursor + 4) != Some(&[0x85, 0xc0, 0x0f, 0x84]) {
+        return Err("missing IsWindow branch".into());
+    }
+    let rel = read_i32_le(bytes, cursor + 4).ok_or("truncated IsWindow branch")?;
+    cursor += 8;
+    let epilogue_offset = checked_rel32(cursor, rel).ok_or("invalid IsWindow epilogue offset")?;
+
+    // mov ecx, [ebx+4]; push ecx; call [IsWindowVisible]
+    if bytes.get(cursor..cursor + 6) != Some(&[0x8b, 0x4b, 0x04, 0x51, 0xff, 0x15]) {
+        return Err("missing IsWindowVisible check".into());
+    }
+    cursor += 10;
+    if bytes.get(cursor..cursor + 4) != Some(&[0x85, 0xc0, 0x0f, 0x84]) {
+        return Err("missing IsWindowVisible branch".into());
+    }
+    let rel = read_i32_le(bytes, cursor + 4).ok_or("truncated IsWindowVisible branch")?;
+    cursor += 8;
+    if checked_rel32(cursor, rel) != Some(epilogue_offset) {
+        return Err("IsWindowVisible branch target mismatch".into());
+    }
+
+    // mov edx, [ebx + lines_end]; sub edx, [ebx + lines_begin]; test edx, 0FFFFFFFCh; je epilogue
+    let (lines_end, next) =
+        decode_ebx_mem_disp(bytes, cursor, 0x8b, 2).ok_or("missing lines_end load")?;
+    let (lines_begin, next) =
+        decode_ebx_mem_disp(bytes, next, 0x2b, 2).ok_or("missing lines_begin sub")?;
+    cursor = next;
+    if bytes.get(cursor..cursor + 8) != Some(&[0xf7, 0xc2, 0xfc, 0xff, 0xff, 0xff, 0x0f, 0x84]) {
+        return Err("missing lyric vector empty check".into());
+    }
+    let rel = read_i32_le(bytes, cursor + 8).ok_or("truncated lyric vector branch")?;
+    cursor += 12;
+    if checked_rel32(cursor, rel) != Some(epilogue_offset) {
+        return Err("lyric vector branch target mismatch".into());
+    }
+    if lines_end != lines_begin.saturating_add(size_of::<u32>())
+        || lines_begin < LYRIC_DATA_LINES_OFFSET
+        || !lines_begin.is_multiple_of(4)
+    {
+        return Err(format!(
+            "invalid lyric vector offsets begin=0x{lines_begin:x} end=0x{lines_end:x}"
+        ));
+    }
+
+    let epilogue_end = epilogue_offset
+        .checked_add(UPDATE_EPILOGUE.len())
+        .ok_or("epilogue offset overflow")?;
+    if epilogue_offset <= cursor
+        || bytes.get(epilogue_offset..epilogue_end) != Some(UPDATE_EPILOGUE)
+    {
+        return Err("update epilogue mismatch".into());
+    }
+
+    let mut matched = None;
+    for position in cursor..epilogue_offset {
+        if let Some((current_line, line_progress)) = match_tail_offsets(
+            bytes,
+            position,
+            epilogue_offset,
+            function_address,
+            lines_begin,
+            &is_executable,
+        ) {
+            if matched.is_some() {
+                return Err("ambiguous lyric progress tail sequence".into());
+            }
+            matched = Some((current_line, line_progress));
+        }
+    }
+
+    let (current_line, line_progress) =
+        matched.ok_or("could not locate current_line and line_progress tail sequence")?;
+    Ok(RenderLayout {
+        current_line,
+        line_progress,
+        lines_begin,
+        lines_end,
+    })
+}
+
+fn match_tail_offsets(
+    bytes: &[u8],
+    start: usize,
+    epilogue_offset: usize,
+    function_address: usize,
+    lines_begin: usize,
+    is_executable: &impl Fn(usize) -> bool,
+) -> Option<(usize, usize)> {
+    // cmp [ebx + current_line], esi
+    let (current_line, p) = decode_ebx_mem_disp(bytes, start, 0x39, 6)?;
+    // jge +mov_len
+    if *bytes.get(p)? != 0x7d {
+        return None;
+    }
+    let jge_disp = usize::from(*bytes.get(p + 1)?);
+    let mov_start = p + 2;
+    // mov [ebx + current_line], esi
+    let (clamped_line, p) = decode_ebx_mem_disp(bytes, mov_start, 0x89, 6)?;
+    if clamped_line != current_line || p - mov_start != jge_disp {
+        return None;
+    }
+    // mov edx, [ebx + current_line]
+    let (loaded_line, p) = decode_ebx_mem_disp(bytes, p, 0x8b, 2)?;
+    if loaded_line != current_line {
+        return None;
+    }
+    // push ecx
+    if *bytes.get(p)? != 0x51 {
+        return None;
+    }
+    // lea eax, [ebx + lyric_data]
+    let (lyric_data, p) = decode_ebx_mem_disp(bytes, p + 1, 0x8d, 0)?;
+    if lyric_data.checked_add(LYRIC_DATA_LINES_OFFSET)? != lines_begin {
+        return None;
+    }
+    // fstp dword ptr [esp]
+    if bytes.get(p..p + 3) != Some(&[0xd9, 0x1c, 0x24]) {
+        return None;
+    }
+    // call compute_line_progress
+    if *bytes.get(p + 3)? != 0xe8 {
+        return None;
+    }
+    let call_rel = read_i32_le(bytes, p + 4)?;
+    let p = p + 8;
+    let call_target = function_address
+        .wrapping_add(p)
+        .wrapping_add(call_rel as isize as usize);
+    if !is_executable(call_target) {
+        return None;
+    }
+    // fstp dword ptr [esp + slot]; fld dword ptr [esp + slot]
+    if bytes.get(p..p + 3) != Some(&[0xd9, 0x5c, 0x24]) {
+        return None;
+    }
+    let stack_slot = *bytes.get(p + 3)?;
+    if bytes.get(p + 4..p + 7) != Some(&[0xd9, 0x44, 0x24]) || *bytes.get(p + 7)? != stack_slot {
+        return None;
+    }
+    // fst dword ptr [ebx + line_progress]
+    let (line_progress, p) = decode_ebx_mem_disp(bytes, p + 8, 0xd9, 2)?;
+    // fld1; fcom st(1); fnstsw ax; fstp st(1); test ah, 5; jp rel8; push esi
+    if bytes.get(p..p + 11)
+        != Some(&[
+            0xd9, 0xe8, 0xd8, 0xd1, 0xdf, 0xe0, 0xdd, 0xd9, 0xf6, 0xc4, 0x05,
+        ])
+    {
+        return None;
+    }
+    if *bytes.get(p + 11)? != 0x7a || *bytes.get(p + 13)? != 0x56 {
+        return None;
+    }
+    // fstp dword ptr [ebx + line_progress]
+    let (clamped_progress, end) = decode_ebx_mem_disp(bytes, p + 14, 0xd9, 3)?;
+    if clamped_progress != line_progress || end > epilogue_offset {
+        return None;
+    }
+    if !current_line.is_multiple_of(4)
+        || !line_progress.is_multiple_of(4)
+        || current_line == line_progress
+        || current_line >= lines_begin
+        || line_progress >= lines_begin
+    {
+        return None;
+    }
+    Some((current_line, line_progress))
+}
+
+fn decode_ebx_mem_disp(bytes: &[u8], offset: usize, opcode: u8, reg: u8) -> Option<(usize, usize)> {
+    if *bytes.get(offset)? != opcode {
+        return None;
+    }
+    let modrm = *bytes.get(offset + 1)?;
+    let disp8_modrm = 0x40 | ((reg & 0x07) << 3) | 0x03;
+    let disp32_modrm = 0x80 | ((reg & 0x07) << 3) | 0x03;
+    if modrm == disp8_modrm {
+        let displacement = *bytes.get(offset + 2)? as i8;
+        let value = usize::try_from(displacement).ok()?;
+        Some((value, offset + 3))
+    } else if modrm == disp32_modrm {
+        let displacement = read_i32_le(bytes, offset + 2)?;
+        let value = usize::try_from(displacement).ok()?;
+        (value <= 0x10_000).then_some((value, offset + 6))
+    } else {
+        None
+    }
+}
+
+fn read_i32_le(bytes: &[u8], offset: usize) -> Option<i32> {
+    let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(i32::from_le_bytes(slice))
+}
+
+fn checked_rel32(next_offset: usize, relative: i32) -> Option<usize> {
+    let target = i64::try_from(next_offset)
+        .ok()?
+        .checked_add(i64::from(relative))?;
+    usize::try_from(target).ok()
 }
 
 fn hex_bytes(bytes: &[u8]) -> String {
@@ -1045,10 +1305,14 @@ impl PeImage {
     }
 
     fn executable(&self, address: usize) -> bool {
-        self.sections.iter().any(|section| {
-            section.executable
-                && address >= section.address
-                && address < section.address.saturating_add(section.length)
+        self.executable_tail_len(address).is_some()
+    }
+
+    fn executable_tail_len(&self, address: usize) -> Option<usize> {
+        self.sections.iter().find_map(|section| {
+            let end = section.address.saturating_add(section.length);
+            (section.executable && address >= section.address && address < end)
+                .then_some(end - address)
         })
     }
 
@@ -1072,4 +1336,191 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack
         .windows(needle.len())
         .position(|window| window == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn emit_ebx_mem(buffer: &mut Vec<u8>, opcode: u8, reg: u8, disp: usize) {
+        buffer.push(opcode);
+        if disp <= 0x7f {
+            buffer.push(0x40 | ((reg & 0x07) << 3) | 0x03);
+            buffer.push(disp as u8);
+        } else {
+            buffer.push(0x80 | ((reg & 0x07) << 3) | 0x03);
+            buffer.extend_from_slice(&(disp as i32).to_le_bytes());
+        }
+    }
+
+    fn build_synthetic_update(layout: RenderLayout, lyric_data: usize) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(UPDATE_HEADER_PREFIX);
+        bytes.extend_from_slice(&0x1019_2ee4_u32.to_le_bytes());
+        bytes.extend_from_slice(&[0x85, 0xc0, 0x0f, 0x84]);
+        let je1_pos = bytes.len();
+        bytes.extend_from_slice(&0_i32.to_le_bytes());
+
+        bytes.extend_from_slice(&[0x8b, 0x4b, 0x04, 0x51, 0xff, 0x15]);
+        bytes.extend_from_slice(&0x1019_2e4c_u32.to_le_bytes());
+        bytes.extend_from_slice(&[0x85, 0xc0, 0x0f, 0x84]);
+        let je2_pos = bytes.len();
+        bytes.extend_from_slice(&0_i32.to_le_bytes());
+
+        emit_ebx_mem(&mut bytes, 0x8b, 2, layout.lines_end);
+        emit_ebx_mem(&mut bytes, 0x2b, 2, layout.lines_begin);
+        bytes.extend_from_slice(&[0xf7, 0xc2, 0xfc, 0xff, 0xff, 0xff, 0x0f, 0x84]);
+        let je3_pos = bytes.len();
+        bytes.extend_from_slice(&0_i32.to_le_bytes());
+
+        // Representative body padding between lines check and tail.
+        bytes.extend_from_slice(&[0x90; 64]);
+
+        // cmp [ebx + current_line], esi; jge +mov_len; mov [ebx + current_line], esi
+        emit_ebx_mem(&mut bytes, 0x39, 6, layout.current_line);
+        let mov_len: u8 = if layout.current_line <= 0x7f { 3 } else { 6 };
+        bytes.extend_from_slice(&[0x7d, mov_len]);
+        emit_ebx_mem(&mut bytes, 0x89, 6, layout.current_line);
+        // mov edx, [ebx + current_line]; push ecx; lea eax, [ebx + lyric_data]
+        emit_ebx_mem(&mut bytes, 0x8b, 2, layout.current_line);
+        bytes.push(0x51);
+        emit_ebx_mem(&mut bytes, 0x8d, 0, lyric_data);
+        // fstp dword ptr [esp]; call +0x1000
+        bytes.extend_from_slice(&[0xd9, 0x1c, 0x24, 0xe8]);
+        bytes.extend_from_slice(&0x1000_i32.to_le_bytes());
+        // fstp dword ptr [esp+24h]; fld dword ptr [esp+24h]
+        bytes.extend_from_slice(&[0xd9, 0x5c, 0x24, 0x24, 0xd9, 0x44, 0x24, 0x24]);
+        // fst dword ptr [ebx + line_progress]
+        emit_ebx_mem(&mut bytes, 0xd9, 2, layout.line_progress);
+        // fld1; fcom st(1); fnstsw ax; fstp st(1); test ah, 5; jp +0x16; push esi
+        bytes.extend_from_slice(&[
+            0xd9, 0xe8, 0xd8, 0xd1, 0xdf, 0xe0, 0xdd, 0xd9, 0xf6, 0xc4, 0x05, 0x7a, 0x16, 0x56,
+        ]);
+        // fstp dword ptr [ebx + line_progress]
+        emit_ebx_mem(&mut bytes, 0xd9, 3, layout.line_progress);
+        bytes.extend_from_slice(&[0x90; 16]);
+
+        let epilogue_offset = bytes.len();
+        bytes.extend_from_slice(UPDATE_EPILOGUE);
+
+        for je_pos in [je1_pos, je2_pos, je3_pos] {
+            let rel = (epilogue_offset - (je_pos + 4)) as i32;
+            bytes[je_pos..je_pos + 4].copy_from_slice(&rel.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn resolves_standard_layout_for_2_21_176_and_2_21_208() {
+        let legacy = RenderLayout {
+            current_line: 0x2c,
+            line_progress: 0x30,
+            lines_begin: 0xb8,
+            lines_end: 0xbc,
+        };
+        let legacy_bytes = build_synthetic_update(legacy, 0x9c);
+        let resolved_legacy =
+            parse_render_layout(&legacy_bytes, 0x1010_0000, |addr| addr >= 0x1000_1000).unwrap();
+        assert_eq!(resolved_legacy, legacy);
+
+        let updated = RenderLayout {
+            current_line: 0x2c,
+            line_progress: 0x34,
+            lines_begin: 0xbc,
+            lines_end: 0xc0,
+        };
+        let updated_bytes = build_synthetic_update(updated, 0xa0);
+        let resolved_updated =
+            parse_render_layout(&updated_bytes, 0x1010_8f30, |addr| addr >= 0x1000_1000).unwrap();
+        assert_eq!(resolved_updated, updated);
+    }
+
+    #[test]
+    fn resolves_live_show_layout_with_disp32_offsets() {
+        let live = RenderLayout {
+            current_line: 0x100,
+            line_progress: 0x104,
+            lines_begin: 0x190,
+            lines_end: 0x194,
+        };
+        let live_bytes = build_synthetic_update(live, 0x174);
+        let resolved =
+            parse_render_layout(&live_bytes, 0x1008_a630, |addr| addr >= 0x1000_1000).unwrap();
+        assert_eq!(resolved, live);
+    }
+
+    #[test]
+    fn fails_closed_on_mismatched_lyric_data_offset_or_non_executable_call() {
+        let layout = RenderLayout {
+            current_line: 0x2c,
+            line_progress: 0x34,
+            lines_begin: 0xbc,
+            lines_end: 0xc0,
+        };
+        let bad_lyric_data = build_synthetic_update(layout, 0x9c);
+        assert!(
+            parse_render_layout(&bad_lyric_data, 0x1010_8f30, |addr| addr >= 0x1000_1000).is_err()
+        );
+
+        let good_bytes = build_synthetic_update(layout, 0xa0);
+        assert!(parse_render_layout(&good_bytes, 0x1010_8f30, |_| false).is_err());
+
+        let mut bad_epilogue = good_bytes.clone();
+        *bad_epilogue.last_mut().unwrap() = 0xff;
+        assert!(
+            parse_render_layout(&bad_epilogue, 0x1010_8f30, |addr| addr >= 0x1000_1000).is_err()
+        );
+    }
+
+    #[test]
+    fn fails_closed_on_invalid_vector_stride() {
+        let bad_stride = RenderLayout {
+            current_line: 0x2c,
+            line_progress: 0x34,
+            lines_begin: 0xbc,
+            lines_end: 0xc4,
+        };
+        let bytes = build_synthetic_update(bad_stride, 0xa0);
+        assert!(parse_render_layout(&bytes, 0x1010_8f30, |addr| addr >= 0x1000_1000).is_err());
+    }
+
+    #[test]
+    fn resolves_layouts_from_installed_ksongs_ui_when_present() {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::Win32::Foundation::FreeLibrary;
+        use windows::Win32::System::LibraryLoader::{DONT_RESOLVE_DLL_REFERENCES, LoadLibraryExW};
+        use windows::core::PCWSTR;
+
+        let path = Path::new(r"C:\Program Files (x86)\Tencent\WeSing\KSongsUI.dll");
+        if !path.is_file() {
+            return;
+        }
+        let wide: Vec<u16> = path
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        let module =
+            unsafe { LoadLibraryExW(PCWSTR(wide.as_ptr()), None, DONT_RESOLVE_DLL_REFERENCES) }
+                .expect("map installed KSongsUI.dll without executing DllMain");
+
+        let result = (|| -> Result<(RenderLayout, RenderLayout), String> {
+            let image = unsafe { PeImage::from_module(module.0 as usize) }?;
+            let standard = unsafe { image.find_virtual_method(STANDARD_RTTI, 4) }?;
+            let live = unsafe { image.find_virtual_method(LIVE_RTTI, 4) }?;
+            let standard_layout = unsafe { resolve_render_layout(&image, standard, "standard") }?;
+            let live_layout = unsafe { resolve_render_layout(&image, live, "live-show") }?;
+            Ok((standard_layout, live_layout))
+        })();
+
+        let _ = unsafe { FreeLibrary(module) };
+
+        let (standard_layout, live_layout) =
+            result.expect("resolve layouts from installed KSongsUI.dll");
+        eprintln!("installed KSongsUI.dll standard={standard_layout:#x?} live={live_layout:#x?}");
+        assert_eq!(standard_layout.lines_end, standard_layout.lines_begin + 4);
+        assert_eq!(live_layout.lines_end, live_layout.lines_begin + 4);
+        assert_ne!(standard_layout.current_line, standard_layout.line_progress);
+        assert_ne!(live_layout.current_line, live_layout.line_progress);
+    }
 }

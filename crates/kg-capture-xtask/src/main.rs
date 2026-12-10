@@ -74,6 +74,17 @@ fn test_all() -> Result<(), String> {
         ],
     )?;
     run_cargo(
+        "test x86 hook",
+        &[
+            "test",
+            "--lib",
+            "-p",
+            "kg-capture-hook",
+            "--target",
+            "i686-pc-windows-msvc",
+        ],
+    )?;
+    run_cargo(
         "test x86 injector",
         &[
             "test",
